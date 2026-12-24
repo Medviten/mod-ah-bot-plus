@@ -284,8 +284,12 @@ uint32 AuctionHouseBot::GetStackSizeForItem(ItemTemplate const* itemProto) const
         return 1;
 }
 
-void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice)
+void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice, bool suggestPrice)
 {
+    // WHE: a random buyout in [low, high], or for suggestPrice the point 3/8 up the range: the base value in the usual
+    // [0.85, 1.25] x base range, which a later random draw reaches about 60% of the time, so a suggested buyout sells
+    auto vary = [suggestPrice](uint32 low, uint32 high) { return suggestPrice ? uint32(low + uint64(high - low) * 3 / 8) : urand(low, high); };
+
     if (CompleteItemValueOverrideEnabled == true)
     {
         auto it = CompleteItemValueOverrideItemListByItemID.find(itemProto->ItemId);
@@ -293,7 +297,7 @@ void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto, uint64& 
         {
             outBuyoutPrice = it->second;
             if (CompleteItemValueOverrideDoApplyBuyoutVariations == true)
-                outBuyoutPrice = urand(outBuyoutPrice * (1.0f - BuyoutVariationReducePercent), outBuyoutPrice * (1.0f + BuyoutVariationAddPercent));
+                outBuyoutPrice = vary(outBuyoutPrice * (1.0f - BuyoutVariationReducePercent), outBuyoutPrice * (1.0f + BuyoutVariationAddPercent));
 
             if (CompleteItemValueOverrideDoApplyBidVariations == true)
             {
@@ -388,9 +392,9 @@ void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto, uint64& 
 
     // Set the minimum price
     if (outBuyoutPrice < PriceMinimumCenterBase)
-        outBuyoutPrice = urand(PriceMinimumCenterBase * (1.0f - BuyoutVariationReducePercent), PriceMinimumCenterBase * (1.0f + BuyoutVariationAddPercent));
+        outBuyoutPrice = vary(PriceMinimumCenterBase * (1.0f - BuyoutVariationReducePercent), PriceMinimumCenterBase * (1.0f + BuyoutVariationAddPercent));
     else
-        outBuyoutPrice = urand(outBuyoutPrice * (1.0f - BuyoutVariationReducePercent), outBuyoutPrice * (1.0f + BuyoutVariationAddPercent));
+        outBuyoutPrice = vary(outBuyoutPrice * (1.0f - BuyoutVariationReducePercent), outBuyoutPrice * (1.0f + BuyoutVariationAddPercent));
 
     // Ensure no multipliers are zero or negative
     if (classPriceMultiplier <= 0.0f)
@@ -442,7 +446,7 @@ void AuctionHouseBot::CalculateItemValue(ItemTemplate const* itemProto, uint64& 
     if (BuyoutBelowVendorVariationAddPercentEnabled == true && outBuyoutPrice < itemProto->SellPrice)
     {
         float minLowPriceAddVariancePercent = 1.0f + BuyoutBelowVendorVariationAddPercent;
-        outBuyoutPrice = urand(itemProto->SellPrice, minLowPriceAddVariancePercent * itemProto->SellPrice);
+        outBuyoutPrice = vary(itemProto->SellPrice, minLowPriceAddVariancePercent * itemProto->SellPrice);
     }
 
     // Calculate a bid price based on a variance against buyout price
@@ -1759,14 +1763,16 @@ void AuctionHouseBot::AddNewAuctionBuyerBotBid(std::vector<Player*> AHBPlayers, 
         // price table was built) get UINT32_MAX, which behaves the same as "not sold by a vendor"
         bool preventedOverpayingForVendorItem = false;
         uint32 vendorSellPrice = prototype->ItemId < vendorItemsPrices.size() ? vendorItemsPrices[prototype->ItemId] : UINT32_MAX;
-        if (PreventOverpayingForVendorItems && vendorSellPrice > 0)
+        // WHE: the vendor's price (BuyPrice, see PopulateVendorItemsPrices) is per item, the auction's for the whole stack
+        uint64 vendorStackPrice = uint64(vendorSellPrice) * pItem->GetCount();
+        if (PreventOverpayingForVendorItems && vendorSellPrice > 0 && vendorSellPrice != UINT32_MAX)
         {
-            if (doBuyout && auction->buyout > vendorSellPrice)
+            if (doBuyout && auction->buyout > vendorStackPrice)
             {
                 doBuyout = false;
                 preventedOverpayingForVendorItem = true;
             }
-            if (doBid && calcBidAmount > vendorSellPrice)
+            if (doBid && calcBidAmount > vendorStackPrice)
             {
                 doBid = false;
                 preventedOverpayingForVendorItem = true;
@@ -2581,6 +2587,30 @@ const char* AuctionHouseBot::GetCategoryName(ItemClass category)
     }
 }
 
+// WHE: mirrors the price checks in AddNewAuctionBuyerBotBid with the top of every random range, so a buyout at or
+// below this can be bought (only rarely at the top itself, as the buyer's price is random)
+void AuctionHouseBot::GetBuyerMaxBuyout(ItemTemplate const* itemProto, uint64& outUnitPrice, uint32& outStackCap)
+{
+    outUnitPrice = 0;
+    outStackCap = 0;
+    if (!BuyingBotEnabled)
+        return;
+
+    uint64 discardBidPrice = 0;
+    uint64 willingToSpendPerItemPrice = 0;
+    CalculateItemValue(itemProto, discardBidPrice, willingToSpendPerItemPrice, true);
+    willingToSpendPerItemPrice = (uint64)((float)willingToSpendPerItemPrice * BuyingBotAcceptablePriceModifier);
+
+    // The buyer needs buyout < its random price x count, so one copper per item under the suggested point
+    if (willingToSpendPerItemPrice > 1)
+        outUnitPrice = willingToSpendPerItemPrice - 1;
+
+    // The buyer pays at most the vendor's price per item for an item a vendor sells
+    uint32 vendorSellPrice = itemProto->ItemId < vendorItemsPrices.size() ? vendorItemsPrices[itemProto->ItemId] : UINT32_MAX;
+    if (PreventOverpayingForVendorItems && vendorSellPrice > 0 && vendorSellPrice != UINT32_MAX && outUnitPrice > vendorSellPrice)
+        outUnitPrice = vendorSellPrice;
+}
+
 void AuctionHouseBot::PopulateVendorItemsPrices()
 {
     // Load vendor items' prices into a vector for fast lookup
@@ -2595,7 +2625,9 @@ void AuctionHouseBot::PopulateVendorItemsPrices()
     // Size by max entry + 1 so the highest entry itself is a valid index
     vendorItemsPrices = std::vector<uint32>(maxItemID + 1, UINT32_MAX);
 
-    QueryResult result = WorldDatabase.Query("SELECT v.entry, MIN(v.SellPrice) AS SellPrice FROM item_template v JOIN npc_vendor p ON v.entry = p.item WHERE v.class != {} GROUP BY v.entry", ITEM_CLASS_TRADE_GOODS);
+    // WHE: what a vendor charges (BuyPrice), not what it pays the player (SellPrice): the buyer never paid more for a
+    // vendor-sold item than the vendor gives for it, so auctioning such items was pointless
+    QueryResult result = WorldDatabase.Query("SELECT v.entry, MIN(v.BuyPrice) AS BuyPrice FROM item_template v JOIN npc_vendor p ON v.entry = p.item WHERE v.class != {} GROUP BY v.entry", ITEM_CLASS_TRADE_GOODS);
     if (result)
     {
         do

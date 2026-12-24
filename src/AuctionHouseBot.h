@@ -359,7 +359,11 @@ public:
     const char* GetQualityName(ItemQualities quality);
     const char* GetCategoryName(ItemClass category);
     uint32 GetStackSizeForItem(ItemTemplate const* itemProto) const;
-    void CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice);
+    // WHE: suggestPrice takes a fixed point of every random price range (3/8 up it) instead of a random value
+    void CalculateItemValue(ItemTemplate const* itemProto, uint64& outBidPrice, uint64& outBuyoutPrice, bool suggestPrice = false);
+    // WHE: a buyout per item the buyer bot takes on most of its looks (0 if none) and the cap on a whole stack's buyout (0 if
+    // none), for the auction UI's suggested price
+    void GetBuyerMaxBuyout(ItemTemplate const* itemProto, uint64& outUnitPrice, uint32& outStackCap);
     void PopulateItemDropChances();
     void PopulateItemDropChancesForCategoryAndQuality(ItemClass category, std::string qualities);
     void InitializeAdvancedListingRuleUseDropRatesTiers();

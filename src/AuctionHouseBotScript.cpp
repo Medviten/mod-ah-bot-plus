@@ -7,7 +7,9 @@
 #include "AuctionHouseBot.h"
 #include "Log.h"
 #include "Mail.h"
+#include "ObjectMgr.h"
 #include "Player.h"
+#include <cstdio>
 #include "WorldSession.h"
 
 class AHBot_WorldScript : public WorldScript
@@ -245,10 +247,42 @@ public:
     }
 };
 
+// WHE: answers the auction UI's "WHE_AHPRICE\t<itemID>" addon whisper to oneself with
+// "WHE_AHPRICE\t<itemID>:<unitCopper>:<stackCapCopper>", the highest buyout per item the buyer bot accepts and the
+// cap on a stack's buyout (0 = none)
+class AHBot_PlayerScript : public PlayerScript
+{
+public:
+    AHBot_PlayerScript() : PlayerScript("AHBot_PlayerScript", { PLAYERHOOK_CAN_PLAYER_USE_PRIVATE_CHAT }) { }
+
+    bool OnPlayerCanUseChat(Player* player, uint32 /*type*/, uint32 language, std::string& msg, Player* receiver) override
+    {
+        static std::string const prefix = "WHE_AHPRICE\t";
+        if (language != LANG_ADDON || receiver != player || msg.compare(0, prefix.size(), prefix) != 0)
+            return true;
+
+        uint32 itemID = 0;
+        if (std::sscanf(msg.c_str() + prefix.size(), "%u", &itemID) != 1)
+            return false;
+
+        uint64 unitPrice = 0;
+        uint32 stackCap = 0;
+        if (ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemID))
+            auctionbot->GetBuyerMaxBuyout(proto, unitPrice, stackCap);
+
+        WorldPacket data;
+        ChatHandler::BuildChatPacket(data, CHAT_MSG_WHISPER, LANG_ADDON, player, player,
+            Acore::StringFormat("{}{}:{}:{}", prefix, itemID, unitPrice, stackCap));
+        player->SendDirectMessage(&data);
+        return false;
+    }
+};
+
 void AddAHBotScripts()
 {
     new AHBot_WorldScript();
     new AHBot_AuctionHouseScript();
     new AHBot_MailScript();
     new AHBot_CommandScript();
+    new AHBot_PlayerScript();
 }
